@@ -1,10 +1,14 @@
 import asyncio
+from datetime import datetime, timezone
+from secrets import token_hex
 import logging
 import re
 from html import escape as h
 
 from telegram import (
     InputMediaPhoto,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     KeyboardButton,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
@@ -63,6 +67,8 @@ _pending_car_progress_tasks: dict[int, asyncio.Task] = {}
 ) = range(13)
 
 JOIN_GROUP = 13
+DRIVER_OFFER = 14
+OFFER_URL = "https://telegra.ph/Ommafiv-oferta-Salom-taxi-komitentlari-uchun-12-16"
 REQUIRED_GROUP = ""
 JOIN_KEYBOARD = subscription_keyboard("driver:check_membership")
 
@@ -180,6 +186,57 @@ async def check_membership(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     clear_application(context)
     context.user_data["_application_kind"] = "driver"
     context.user_data["_application_region"] = region
+    return await show_driver_offer(update, context)
+
+
+async def show_driver_offer(update, context):
+    nonce = token_hex(8)
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("📄 Ofertani o‘qish", url=OFFER_URL)],
+        [InlineKeyboardButton("✅ Oferta shartlariga roziman",
+                              callback_data=f"salom:offer:yes:{nonce}")],
+        [InlineKeyboardButton("❌ Rad etaman",
+                              callback_data=f"salom:offer:no:{nonce}")],
+    ])
+    await update.effective_message.reply_text(
+        "📄 <b>SALOM Taxi · Ommaviy oferta</b>\n\n"
+        "Arizani boshlashdan oldin oferta bilan tanishing.\n"
+        "Shartlarga rozi bo‘lsangiz, «Oferta shartlariga roziman» tugmasini bosing.",
+        parse_mode="HTML", reply_markup=keyboard,
+    )
+    context.user_data["_driver_offer"] = (nonce, OFFER_URL)
+    return DRIVER_OFFER
+
+
+async def driver_offer_choice(update, context):
+    query = update.callback_query
+    _, _, choice, nonce = query.data.split(":")
+    if context.user_data.get("_driver_offer") != (nonce, OFFER_URL):
+        await query.answer("Bu tugma eskirgan. Oxirgi ofertani tasdiqlang.", show_alert=True)
+        return DRIVER_OFFER
+    await query.answer()
+    if choice == "no":
+        await update.effective_message.reply_text(
+            "Ariza bekor qilindi. Asosiy menyuga qaytdingiz.", reply_markup=main_keyboard()
+        )
+        clear_application(context)
+        result = ConversationHandler.END
+    else:
+        region = _region_required(context)
+        result = await ask_driver_name(update, context, region)
+        context.user_data["driver_offer_acceptance"] = {
+            "url": OFFER_URL, "accepted_at": datetime.now(timezone.utc).isoformat(),
+            "telegram_id": query.from_user.id,
+        }
+        context.user_data.pop("_driver_offer", None)
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except (BadRequest, NetworkError):
+        logger.info("Offer keyboard could not be removed")
+    return result
+
+
+async def ask_driver_name(update, context, region):
     await update.effective_message.reply_text(
         f"{premium_markup('APPLICATION', '📝')} <b>{region_name(region)} — haydovchilik arizasi</b>\n\n"
         "Iltimos, <b>ism va familiyangizni</b> yozing. "
@@ -797,6 +854,10 @@ def build_driver_conversation() -> ConversationHandler:
                     check_membership, pattern=r"^driver:check_membership$",
                 ),
                 MessageHandler(~filters.COMMAND, check_membership),
+            ],
+            DRIVER_OFFER: [
+                CallbackQueryHandler(driver_offer_choice, pattern=r"^salom:offer:(yes|no):[0-9a-f]{16}$"),
+                MessageHandler(~filters.COMMAND, show_driver_offer),
             ],
             NAME: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, get_name),
